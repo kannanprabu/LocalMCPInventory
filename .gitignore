@@ -1,0 +1,11 @@
+# MCP Discovery Reports (contain sensitive endpoint data)
+MCP_Report_*.json
+MCP_Report_*.csv
+
+# Any exported scan results
+*.json.bak
+MCP_Discovery_*
+
+# Temporary/output files
+*.tmp
+*.log

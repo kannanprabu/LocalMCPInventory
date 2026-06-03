@@ -1,0 +1,345 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// MCP Server Discovery — Microsoft Defender for Endpoint Advanced Hunting KQL
+// Version: 2.0.0
+// Use in: security.microsoft.com > Hunting > Advanced Hunting
+// Aligned with: Detect-MCPServers-Local.ps1 v2.0, MCP-Intune-Detection.ps1 v2.0
+// ═══════════════════════════════════════════════════════════════════════════
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 1: MCP Process Detection (Process Create Events)
+// Detects node/python/npx processes launching known MCP server patterns
+// Aligned patterns with all PowerShell scripts v2.0
+// ───────────────────────────────────────────────────────────────────────────
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName in~ ("node.exe", "python.exe", "python3.exe", "npx.exe", "uvx.exe", "deno.exe", "bun.exe", "dotnet.exe", "java.exe")
+| where ProcessCommandLine has_any (
+    "@modelcontextprotocol",
+    "mcp-server",
+    "mcp_server",
+    "fastmcp",
+    "stdio_server",
+    "mcphost",
+    "mcp.server",
+    "@anthropic/mcp",
+    "@anthropic",
+    "server-filesystem",
+    "server-github",
+    "server-slack",
+    "server-postgres",
+    "server-brave-search",
+    "mcp-proxy",
+    "supergateway",
+    "smithery",
+    "mcpo"
+)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    AccountDomain,
+    FileName,
+    ProcessCommandLine = replace_regex(ProcessCommandLine,
+        @'(?i)(password|secret|token|key|apikey|api_key|bearer|credential)=[^\s;]+', "$1=[REDACTED]"),
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    FolderPath,
+    ProcessId
+| summarize
+    Count = count(),
+    FirstSeen = min(Timestamp),
+    LastSeen  = max(Timestamp),
+    Users     = make_set(AccountName),
+    Commands  = make_set(ProcessCommandLine),
+    PIDs      = make_set(ProcessId)
+    by DeviceName, DeviceId, FileName
+| order by Count desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 2: MCP Config File Activity (File Events)
+// Detects creation/modification of MCP config files
+// Expanded to include all config paths from v2.0 scripts
+// ───────────────────────────────────────────────────────────────────────────
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where FileName has_any (
+    "claude_desktop_config.json",
+    "mcp.json",
+    "mcp_config.json",
+    "mcp-config.json",
+    ".mcp.json",
+    ".claude.json"
+)
+    or (FileName endswith ".json" and FolderPath has_any (
+        "Claude",
+        "\\.mcp",
+        "mcpservers",
+        "\\.cursor",
+        "\\.copilot",
+        "\\.claude",
+        "\\Code\\User",
+        "\\Code - Insiders\\User",
+        "\\Windsurf\\User",
+        "\\VSCodium\\User",
+        "\\Cursor\\User",
+        "\\.vscode"
+    ))
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    ActionType,
+    FileName,
+    FolderPath,
+    FileSize,
+    SHA256
+| summarize
+    Count = count(),
+    LastActivity = max(Timestamp),
+    Actions = make_set(ActionType),
+    Users   = make_set(AccountName)
+    by DeviceName, DeviceId, FileName, FolderPath
+| order by LastActivity desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 3: MCP Network Connections (Network Events)
+// Flags connections from runtime processes on MCP ports
+// Expanded port list aligned with v2.0
+// ───────────────────────────────────────────────────────────────────────────
+DeviceNetworkEvents
+| where Timestamp > ago(7d)
+| where InitiatingProcessFileName in~ ("node.exe", "python.exe", "python3.exe", "uvx.exe", "deno.exe", "bun.exe", "dotnet.exe")
+| where RemotePort in (3000, 3001, 3002, 3100, 3333, 4000, 4001, 5000, 5001, 5555, 7654, 8000, 8001, 8080, 8443, 8888, 9000, 9001, 11434)
+    or LocalPort in (3000, 3001, 3002, 3100, 3333, 4000, 4001, 5000, 5001, 5555, 7654, 8000, 8001, 8080, 8443, 8888, 9000, 9001, 11434)
+| where ActionType in ("ConnectionSuccess", "ListeningConnectionCreated", "InboundConnectionAccepted")
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    ActionType,
+    LocalIP,
+    LocalPort,
+    RemoteIP,
+    RemotePort,
+    RemoteUrl,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine = replace_regex(
+        InitiatingProcessCommandLine,
+        @'(?i)(password|secret|token|key|apikey|api_key|bearer|credential)=[^\s;]+', "$1=[REDACTED]")
+| summarize
+    Count       = count(),
+    FirstSeen   = min(Timestamp),
+    LastSeen    = max(Timestamp),
+    RemotePorts = make_set(RemotePort),
+    LocalPorts  = make_set(LocalPort),
+    RemoteIPs   = make_set(RemoteIP)
+    by DeviceName, DeviceId, InitiatingProcessFileName
+| order by Count desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 4: Intune Registry Beacon (DeviceRegistryEvents)
+// Reads the registry keys written by the Intune Detection/Remediation scripts
+// Provides fleet-wide MCP compliance status in one query
+// ───────────────────────────────────────────────────────────────────────────
+DeviceRegistryEvents
+| where Timestamp > ago(1d)
+| where RegistryKey has "MCP_Discovery"
+| where RegistryValueName in ("Status", "Findings", "FindingCount", "LastScan", "Hostname", "RemediationReport", "RemediationTime", "ScriptVersion")
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    ActionType,
+    RegistryKey,
+    RegistryValueName,
+    RegistryValueData
+| evaluate pivot(RegistryValueName, any(RegistryValueData), DeviceName, DeviceId)
+| extend FindingCount = toint(FindingCount)
+| where Status in ("DETECTED", "REMEDIATED") or FindingCount > 0
+| order by FindingCount desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 5: NPM / pip / pipx / uv Package Install Events
+// Detects installation of MCP-related packages via any package manager
+// ───────────────────────────────────────────────────────────────────────────
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName in~ (
+    "npm.cmd", "npm", "npx.cmd", "npx",
+    "pip.exe", "pip3.exe", "pip3", "pip",
+    "uv.exe", "uvx.exe",
+    "pipx.exe", "pipx",
+    "pnpm.cmd", "pnpm",
+    "yarn.cmd", "yarn",
+    "bun.exe"
+)
+| where ProcessCommandLine has_any (
+    "install",
+    "add",
+    "tool install"
+)
+| where ProcessCommandLine has_any (
+    "modelcontextprotocol",
+    "mcp-server",
+    "fastmcp",
+    "@anthropic",
+    "mcp-client",
+    "claude-mcp",
+    "mcp-proxy",
+    "supergateway",
+    "smithery",
+    "mcpo",
+    "langchain-mcp"
+)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    FileName,
+    ProcessCommandLine = replace_regex(ProcessCommandLine,
+        @'(?i)(password|secret|token|key)=[^\s]+', "$1=[REDACTED]"),
+    InitiatingProcessFileName
+| order by Timestamp desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 6: API Keys in Environment Variables / Command Lines (Sensitive)
+// Flags devices where MCP/AI API keys are visible in process environment
+// Expanded patterns aligned with v2.0
+// ───────────────────────────────────────────────────────────────────────────
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where ProcessCommandLine has_any (
+    "ANTHROPIC_API_KEY",
+    "MCP_SERVER_KEY",
+    "CLAUDE_API_KEY",
+    "MCP_SERVER",
+    "MODEL_CONTEXT",
+    "OPENAI_API_KEY"
+)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    FileName,
+    ProcessCommandLine = replace_regex(ProcessCommandLine,
+        @'(?i)(ANTHROPIC_API_KEY|CLAUDE_API_KEY|OPENAI_API_KEY|MCP_SERVER_KEY)=[^\s;]+', "$1=[REDACTED]"),
+    InitiatingProcessFileName
+| extend RiskLevel = "HIGH — API key visible in process commandline"
+| order by Timestamp desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 7: Enterprise Fleet Summary Dashboard Query
+// One-shot fleet-wide MCP exposure summary — use for executive reporting
+// ───────────────────────────────────────────────────────────────────────────
+let MCPProcesses =
+    DeviceProcessEvents
+    | where Timestamp > ago(7d)
+    | where ProcessCommandLine has_any (
+        "@modelcontextprotocol", "mcp-server", "fastmcp", "mcp.server",
+        "mcp_server", "mcphost", "mcp-proxy", "supergateway", "smithery", "mcpo"
+    )
+    | summarize ProcessCount = count(), Devices_Process = dcount(DeviceName) by bin(Timestamp, 1d);
+
+let MCPFiles =
+    DeviceFileEvents
+    | where Timestamp > ago(7d)
+    | where FileName has_any (
+        "claude_desktop_config.json", "mcp.json", "mcp_config.json",
+        "mcp-config.json", ".mcp.json", ".claude.json"
+    )
+    | summarize FileCount = count(), Devices_File = dcount(DeviceName) by bin(Timestamp, 1d);
+
+MCPProcesses
+| join kind=leftouter MCPFiles on Timestamp
+| project
+    Date         = Timestamp,
+    ProcessEvents = ProcessCount,
+    Devices_withMCPProcess = Devices_Process,
+    ConfigEvents  = FileCount,
+    Devices_withMCPConfig = Devices_File
+| order by Date desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 8: MCP over SSE — Inbound Lateral Movement Risk
+// Flags MCP servers accepting INBOUND connections (not just localhost)
+// ───────────────────────────────────────────────────────────────────────────
+DeviceNetworkEvents
+| where Timestamp > ago(7d)
+| where ActionType == "InboundConnectionAccepted"
+| where InitiatingProcessFileName in~ ("node.exe", "python.exe", "python3.exe", "uvx.exe", "deno.exe", "bun.exe", "dotnet.exe")
+| where RemoteIP !startswith "127." and RemoteIP != "::1"
+| where LocalPort in (3000, 3001, 3002, 3100, 3333, 4000, 4001, 5000, 5001, 5555, 7654, 8000, 8001, 8080, 8443, 8888, 9000, 9001, 11434)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    LocalPort,
+    RemoteIP,
+    RemotePort,
+    InitiatingProcessCommandLine = replace_regex(
+        InitiatingProcessCommandLine,
+        @'(?i)(password|secret|token|key|apikey|api_key|bearer|credential)=[^\s;]+', "$1=[REDACTED]")
+| extend Risk = "HIGH — MCP server accepting external connections (potential lateral movement vector)"
+| order by Timestamp desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 9: Docker Container MCP Detection
+// Detects Docker containers running MCP-related images
+// NEW in v2.0
+// ───────────────────────────────────────────────────────────────────────────
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "docker.exe" or InitiatingProcessFileName =~ "docker.exe"
+| where ProcessCommandLine has "run"
+| where ProcessCommandLine has_any (
+    "mcp", "modelcontextprotocol", "anthropic", "fastmcp", "claude",
+    "mcp-server", "mcp-proxy", "supergateway", "smithery"
+)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    ProcessCommandLine = replace_regex(ProcessCommandLine,
+        @'(?i)(password|secret|token|key|apikey|api_key)=[^\s;]+', "$1=[REDACTED]"),
+    InitiatingProcessFileName
+| order by Timestamp desc
+
+
+// ───────────────────────────────────────────────────────────────────────────
+// QUERY 10: WSL MCP Activity Detection
+// Detects WSL processes that may be running MCP servers
+// NEW in v2.0
+// ───────────────────────────────────────────────────────────────────────────
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "wsl.exe" or InitiatingProcessFileName =~ "wsl.exe"
+| where ProcessCommandLine has_any (
+    "mcp", "fastmcp", "modelcontextprotocol", "anthropic",
+    "mcp-server", "mcp_server", "stdio_server"
+)
+| project
+    Timestamp,
+    DeviceName,
+    DeviceId,
+    AccountName,
+    ProcessCommandLine = replace_regex(ProcessCommandLine,
+        @'(?i)(password|secret|token|key|apikey|api_key)=[^\s;]+', "$1=[REDACTED]"),
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| order by Timestamp desc
